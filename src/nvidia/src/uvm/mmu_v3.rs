@@ -227,14 +227,15 @@ pub const fn make_rm_pte(
 
 /// The V3 form of a leaf PTE in the V2 format with a Turing or later kind (`mmu_v2::make_pte_4k_kind` and the like, whose
 /// Volta kinds are already mapped): the same memory, protection and caching. Access counters stay on, as `make_pte`
-/// writes them for UVM. An invalid entry has no V3 counterpart of its own here and becomes 0.
+/// writes them for UVM. An invalid entry has no V3 counterpart of its own here and becomes 0; so does one whose kind does
+/// not fit V3's four bits, so that an access faults instead of using another kind.
 #[inline]
 pub const fn from_v2_pte(v2: u64) -> u64 {
     use super::mmu_v2;
-    if v2 & PTE_VALID_TRUE == 0 {
+    let kind = v2 >> 56;
+    if v2 & PTE_VALID_TRUE == 0 || kind > 0xf {
         return 0;
     }
-    let kind = (v2 >> 56) & 0xf;
     if kind == PTE_KIND_SMSKED_MESSAGE {
         return make_sked_reflected_pte();
     }
@@ -534,6 +535,9 @@ mod tests {
             0x1001
         );
         assert_eq!(from_v2_pte(0), 0);
+        // Kinds that only exist in eight bits: not 0xf (a reflected SKED entry) and not 0xb
+        assert_eq!(from_v2_pte((0x1f << 56) | 1), 0);
+        assert_eq!(from_v2_pte((0xdb << 56) | 1), 0);
     }
 
     #[test]

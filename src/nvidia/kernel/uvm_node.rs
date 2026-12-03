@@ -80,7 +80,7 @@ fn free_children(children: *mut u32) {
 }
 
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
-/// version 3 (`v3`) a PDE4 page is the root and the PDE3 page is made with it.
+/// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
     active: bool,
     v3: bool,
@@ -158,7 +158,7 @@ impl SysmemPageTree {
         }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
-        if let Some(root) = self.alloc_root() {
+        if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
@@ -174,19 +174,22 @@ impl SysmemPageTree {
         }
     }
 
-    /// The root, with the PDE3 page below its first entry in version 3 (`pde3`).
-    fn alloc_root(&mut self) -> Option<usize> {
-        let root = self.alloc_page(0)?;
-        if self.v3 && self.find_or_alloc_child(root, 0, 0).is_none() {
-            self.destroy();
-            return None;
+    /// The PDE3 page for `va`: the root in version 2, and in version 3 the child of the PDE4 root that VA bit 56 picks.
+    fn pde3(&self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_child(0, mmu_v3::va_indices_4k(va).0)
+        } else {
+            Some(0)
         }
-        Some(root)
     }
 
-    /// The page the walks start from: PDE3 (VA bits 56 and up are 0 in every space made here).
-    fn pde3(&self) -> usize {
-        usize::from(self.v3)
+    /// [`Self::pde3`], made if it is not there yet.
+    fn pde3_or_alloc(&mut self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_or_alloc_child(0, mmu_v3::va_indices_4k(va).0, 0)
+        } else {
+            Some(0)
+        }
     }
 
     /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has. The PDE4 root is made as level 0 too.
@@ -307,7 +310,10 @@ impl SysmemPageTree {
             return HugeMapResult::NoMemory;
         }
         let (i3, i2, i1, i0, _) = self.indices(va);
-        let Some(p2) = self.find_or_alloc_child(self.pde3(), i3, 1) else {
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return HugeMapResult::NoMemory;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return HugeMapResult::NoMemory;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -335,7 +341,10 @@ impl SysmemPageTree {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
-        let Some(p2) = self.find_or_alloc_child(self.pde3(), i3, 1) else {
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return false;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return false;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -389,7 +398,7 @@ impl SysmemPageTree {
             return;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
-        if let Some(p2) = self.find_child(self.pde3(), i3) {
+        if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
             if let Some(p1) = self.find_child(p2, i2) {
                 if let Some(p0) = self.find_child(p1, i1) {
                     if let Some(pt) = self.find_child(p0, i0) {
@@ -411,7 +420,7 @@ impl SysmemPageTree {
             let va = base + cur;
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
                 let (i3, i2, i1, i0, _) = self.indices(va);
-                if let Some(p2) = self.find_child(self.pde3(), i3) {
+                if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
                     if let Some(p1) = self.find_child(p2, i2) {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if let Some(pt) = self.find_child(p0, i0) {

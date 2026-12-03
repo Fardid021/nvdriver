@@ -35,8 +35,8 @@ const PBUS_BAR0_WINDOW: u32 = 0x1700;
 /// The same window from Hopper on; video memory only, so without a target field.
 const XAL_EP_BAR0_WINDOW: u32 = 0x10_fd40;
 const PRAMIN: u32 = 0x70_0000;
-/// `NV_VIRTUAL_FUNCTION`: the doorbell is at +0x90. Reached as coherent system memory of kind SMSKED_MESSAGE.
-const VIRTUAL_FUNCTION: u64 = 0x3_0000;
+/// The page of `NV_VIRTUAL_FUNCTION_DOORBELL` (0x30090). Reached as coherent system memory of kind SMSKED_MESSAGE.
+const VF_DOORBELL_PAGE: u64 = 0x3_0000;
 const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
@@ -380,7 +380,12 @@ impl Ga10xMem {
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
     pub fn bar1_identity(&mut self) -> Result<(), i32> {
-        let Some((len, n_pd0)) = fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+        // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
+        let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
+        let Some((len, n_pd0, vram)) =
+            fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+                .and_then(|(len, n)| Some((len, n, len.checked_sub(doorbell_bytes)?)))
+                .filter(|e| e.2 != 0)
         else {
             crate::ga10x_gsp::error(
                 self.regs.0,
@@ -415,8 +420,6 @@ impl Ga10xMem {
         for i in 1..uppers {
             self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
         }
-        // The last 2 MiB go to the doorbell instead of to video memory (`kfifoConstructUsermodeMemdescs_GH100`).
-        let doorbell = if self.v3 { len - BAR1_DOORBELL_SLOT } else { 0 };
         let mut small = None;
         if self.v3 {
             let Some(pt) = self.alloc(0x1000, 0x1000) else {
@@ -425,24 +428,26 @@ impl Ga10xMem {
                 return Err(ENOMEM);
             };
             for i in 0..BAR1_DOORBELL_BYTES >> 12 {
-                let reg = VIRTUAL_FUNCTION + (i << 12);
+                let reg = VF_DOORBELL_PAGE + (i << 12);
                 self.wr64(pt + 8 * i, self.pte(reg, true, mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8, false, false));
             }
             let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
-            self.wr64(pd0 + (doorbell >> 21) * 16, big);
-            self.wr64(pd0 + (doorbell >> 21) * 16 + 8, small_pde);
+            self.wr64(pd0 + (vram >> 21) * 16, big);
+            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
         self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
         let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(len));
+        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
             self.wr64(root, old);
-            let _ = self.tlb_invalidate(0);
-            self.free(pd0, (n_pd0 as u64) << 12);
-            self.free(pd1, uppers << 12);
-            if let Some(pt) = small {
-                self.free(pt, 0x1000);
+            // without the invalidate the GPU may still walk these tables: then they stay allocated
+            if self.tlb_invalidate(0).is_ok() {
+                self.free(pd0, (n_pd0 as u64) << 12);
+                self.free(pd1, uppers << 12);
+                if let Some(pt) = small {
+                    self.free(pt, 0x1000);
+                }
             }
             crate::ga10x_gsp::error(
                 self.regs.0,
@@ -454,8 +459,8 @@ impl Ga10xMem {
             );
             return Err(e);
         }
-        self.bar1_mapped = if self.v3 { doorbell } else { len };
-        self.bar1_doorbell = doorbell;
+        self.bar1_mapped = vram;
+        self.bar1_doorbell = if self.v3 { vram } else { 0 };
         crate::ga10x_gsp::note(
             self.regs.0,
             b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",

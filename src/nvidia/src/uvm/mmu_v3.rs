@@ -228,7 +228,7 @@ pub const fn make_rm_pte(
 /// The V3 form of a leaf PTE in the V2 format with a Turing or later kind (`mmu_v2::make_pte_4k_kind` and the like, whose
 /// Volta kinds are already mapped): the same memory, protection and caching. Access counters stay on, as `make_pte`
 /// writes them for UVM. An invalid entry has no V3 counterpart of its own here and becomes 0; so does one whose kind does
-/// not fit V3's four bits, so that an access faults instead of using another kind.
+/// not fit V3's four bits or whose address is above bit 51, so that an access faults instead of using another kind or page.
 #[inline]
 pub const fn from_v2_pte(v2: u64) -> u64 {
     use super::mmu_v2;
@@ -266,12 +266,10 @@ pub const fn from_v2_pte(v2: u64) -> u64 {
     } else {
         0
     };
-    PTE_VALID_TRUE
-        | (aperture << 1)
-        | (pcf << 3)
-        | (kind << 8)
-        | ((page << 12) & PDE_ADDRESS)
-        | (peer << 61)
+    if page >> 40 != 0 {
+        return 0; // above V3's address field
+    }
+    PTE_VALID_TRUE | (aperture << 1) | (pcf << 3) | (kind << 8) | (page << 12) | (peer << 61)
 }
 
 /// `NV_MMU_VER3_PDE_ADDRESS` / `_PTE_ADDRESS` (bits 51:12), in place.
@@ -538,6 +536,10 @@ mod tests {
         // Kinds that only exist in eight bits: not 0xf (a reflected SKED entry) and not 0xb
         assert_eq!(from_v2_pte((0x1f << 56) | 1), 0);
         assert_eq!(from_v2_pte((0xdb << 56) | 1), 0);
+        // system memory at the end of V3's address field, and one bit above it
+        let sys = |pa| from_v2_pte(mmu_v2::make_pte_4k(pa, false, Protection::ReadWrite, true));
+        assert_eq!(sys(PDE_ADDRESS) & PDE_ADDRESS, PDE_ADDRESS);
+        assert_eq!(sys(1 << 52), 0);
     }
 
     #[test]

@@ -415,7 +415,8 @@ pub(crate) struct Ga10xGsp {
     /// The GSP-RM release booted: the firmware file, its `.fwversion` and the Booters (all-zero = 580.178.04).
     release: nv_rs_core::gpu::gsp_image::GspFwRelease,
     fwsec2: fw::FwsecV2,
-    /// A Turing boot has started FWSEC-FRTS: from here on the falcons may hold our addresses and WPR2 may be ours.
+    /// A Turing boot has started FWSEC-FRTS, or the FSP was sent the boot message: from here on the falcons may hold our
+    /// addresses and WPR2 may be ours.
     frts_started: bool,
     dma: LinuxDma,
     dma_open: bool,
@@ -2275,6 +2276,7 @@ impl Ga10xGsp {
             self.fsp_dump(b"FSP: message queue busy\0", 0, 0);
             return Err(ETIMEDOUT);
         }
+        self.frts_started = true;
         fsp::send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {
@@ -2765,8 +2767,9 @@ impl Ga10xGsp {
             }
             self.running = false;
         }
-        // a Turing boot that stopped before FWSEC-FRTS gave no falcon an address and set up no WPR2
-        if self.turing() && !self.frts_started {
+        // a Turing boot that stopped before FWSEC-FRTS, or a GB20x boot before its message to the FSP (no FMC file), gave
+        // no falcon an address and set up no WPR2
+        if (self.turing() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
             return true;
         }
         let mut booter_unload_ok = true;

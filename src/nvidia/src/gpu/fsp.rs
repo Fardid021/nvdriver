@@ -11,7 +11,9 @@
 //! `kern_fsp_cot_payload.h` and `gspifpub.h`.
 
 use super::ga10x_gsp::{copy, rd32, span, span_mut, wr32, wr64, zero, Error, Result};
+use super::gsp_boot::riscv_reg::NV_PGSP_FALCON_HWCFG2;
 use super::gsp_boot::GspFirmwareChipFamily;
+use super::gsp_rpc::mctp_create_nvdm_header;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -29,8 +31,6 @@ const EMEMC_AINCW: u32 = 1 << 24;
 const EMEMC_AINCR: u32 = 1 << 25;
 /// `NV_PFSP_FALCON_COMMON_SCRATCH_GROUP_2(0..3)`: the FSP's own error state.
 pub const SCRATCH_GROUP_2: u32 = 0x008f_0320;
-/// `NV_PGSP_FALCON_HWCFG2`.
-const GSP_HWCFG2: u32 = 0x0011_00f4;
 /// `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO/HI` (GB10B, GB20x): the address itself, not shifted.
 const FBHUB0_FLUSH_SYSMEM_LO: u32 = 0x008a_1d58;
 const FBHUB0_FLUSH_SYSMEM_HI: u32 = 0x008a_1d5c;
@@ -39,10 +39,8 @@ const FBHUB0_FLUSH_SYSMEM_HI: u32 = 0x008a_1d5c;
 const CHANNEL_BYTES: usize = 1024;
 /// MCTP header: SOM | EOM, SEID 0, sequence 0 (one packet).
 const MCTP_SINGLE_PACKET: u32 = 0xc000_0000;
-/// NVDM header without its type: vendor-defined PCI message (`0x7e`) of vendor `0x10de`.
-const NVDM_NVIDIA: u32 = 0x0010_de7e;
-const NVDM_TYPE_COT: u32 = 0x14;
-const NVDM_TYPE_FSP_RESPONSE: u32 = 0x15;
+const NVDM_TYPE_COT: u8 = 0x14;
+const NVDM_TYPE_FSP_RESPONSE: u8 = 0x15;
 
 /// `sizeof(NVDM_PAYLOAD_COT)` (packed).
 const COT_BYTES: usize = 860;
@@ -64,9 +62,8 @@ pub const FRTS_BYTES: u32 = 0x10_0000;
 /// `memmgrGetFBEndReserveSizeEstimate_GB100`.
 const FB_END_RESERVE: u64 = 0x22_0000;
 
-/// Chips whose GSP-FMC is started by the FSP through this module.
-// ponytail: GB20x only. GH100 and GB10x use the same mailbox, with another boot-complete register, other
-// key sizes (GH100) and another sysmem flush register: add them when one can be tested.
+/// Chips whose GSP-FMC is started by the FSP through this module: GB20x only. GH100 and GB10x use the same mailbox, with
+/// another boot-complete register, other key sizes (GH100) and another sysmem flush register. Neither has been tested.
 pub const fn boots_through_fsp(family: GspFirmwareChipFamily) -> bool {
     matches!(family, GspFirmwareChipFamily::Gb20x)
 }
@@ -158,7 +155,7 @@ pub fn write_cot_packet(
     let out = span_mut(out, 0, COT_PACKET_BYTES)?;
     zero(out);
     wr32(out, 0, MCTP_SINGLE_PACKET)?;
-    wr32(out, 4, NVDM_NVIDIA | NVDM_TYPE_COT << 24)?;
+    wr32(out, 4, mctp_create_nvdm_header(NVDM_TYPE_COT))?;
     let p = span_mut(out, 8, COT_BYTES)?;
     wr32(p, 0, COT_VERSION | (COT_BYTES as u32) << 16)?;
     wr64(p, 4, fmc_dma)?;
@@ -248,7 +245,7 @@ pub fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply
     // TAIL = HEAD: the packet was received
     io.write32(MSGQ_TAIL, head)?;
     io.write32(MSGQ_HEAD, head)?;
-    if w[1] != NVDM_NVIDIA | NVDM_TYPE_FSP_RESPONSE << 24 {
+    if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     Ok(Some(Reply {
@@ -261,7 +258,7 @@ pub fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply
 /// `_kfspIsGspTargetMaskReleased`: the GSP's registers answer the CPU again (`0xbadf41xx` or 0 while they are
 /// the FSP's alone).
 pub fn gsp_released(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus> {
-    let v = io.read32(GSP_HWCFG2)?;
+    let v = io.read32(NV_PGSP_FALCON_HWCFG2)?;
     Ok(v != 0 && v & 0xffff_ff00 != 0xbadf_4100)
 }
 
@@ -459,7 +456,7 @@ mod tests {
         io.regs.insert(THERM_FSP_BOOT_COMPLETE, 0xff);
         assert_eq!(boot_complete(&mut io), Ok(true));
         for (v, released) in [(0, false), (0xbadf_4124, false), (0x8000_2000, true)] {
-            io.regs.insert(GSP_HWCFG2, v);
+            io.regs.insert(NV_PGSP_FALCON_HWCFG2, v);
             assert_eq!(gsp_released(&mut io), Ok(released));
         }
     }

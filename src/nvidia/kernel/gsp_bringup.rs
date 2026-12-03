@@ -2807,6 +2807,7 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc3c0
             | 0xc4c0
             | 0xc5c0

@@ -139,7 +139,8 @@ const EMPTY: Mirror = Mirror {
     object: 0,
     class: 0,
 };
-const MAX_MIRRORS: usize = 1024;
+/// A CUDA context takes 54: enough for as many of them as `ga10x_objects` has channels for.
+const MAX_MIRRORS: usize = 8192;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
